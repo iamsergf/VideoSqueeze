@@ -1,27 +1,59 @@
 import AVFoundation
 import VideoToolbox
 
-enum Codec: String, CaseIterable, Identifiable {
-    case hevc = "HEVC (H.265)"
-    case h264 = "H.264"
+enum Engine: String, CaseIterable, Identifiable {
+    case x265 = "HEVC — лучшее сжатие"
+    case hardwareHEVC = "HEVC — быстро"
+    case hardwareH264 = "H.264 — совместимость"
     var id: Self { self }
 
-    /// Minimum bits per pixel per frame before we'd rather drop resolution.
-    var minBitsPerPixel: Double { self == .hevc ? 0.035 : 0.055 }
+    var isHardware: Bool { self != .x265 }
+
+    /// Bits per pixel per frame that still looks clean; picks the resolution in size mode.
+    var comfortableBitsPerPixel: Double {
+        switch self {
+        case .x265: return 0.03
+        case .hardwareHEVC: return 0.055
+        case .hardwareH264: return 0.08
+        }
+    }
+
+    /// Below this, even the smallest allowed resolution turns to mush.
+    var minimumBitsPerPixel: Double { comfortableBitsPerPixel * 0.5 }
 }
 
-enum Quality: String, CaseIterable, Identifiable {
-    case high = "Высокое"
-    case medium = "Среднее"
-    case low = "Низкое"
+/// Compression levels, mirroring what online converters offer. Resolution is left alone.
+enum Level: String, CaseIterable, Identifiable {
+    case optimal = "Оптимальный"
+    case small = "Маленький"
+    case smallest = "Самый маленький"
     var id: Self { self }
 
-    /// Bits per pixel per frame for HEVC; H.264 gets a multiplier on top.
-    var bitsPerPixel: Double {
+    /// x265 constant rate factor (lower = better).
+    var crf: Double {
         switch self {
-        case .high: return 0.08
-        case .medium: return 0.05
-        case .low: return 0.03
+        case .optimal: return 23
+        case .small: return 26
+        case .smallest: return 29
+        }
+    }
+
+    /// VideoToolbox constant-quality value (0...1, higher = better), tuned to land near the x265 levels.
+    func hardwareQuality(_ engine: Engine) -> Double {
+        let base: Double
+        switch self {
+        case .optimal: base = 0.62
+        case .small: base = 0.52
+        case .smallest: base = 0.44
+        }
+        // H.264 needs more bits for the same look.
+        return engine == .hardwareH264 ? base + 0.12 : base
+    }
+
+    var audioBitrate: Int {
+        switch self {
+        case .optimal: return 128_000
+        case .small, .smallest: return 96_000
         }
     }
 }
@@ -53,9 +85,9 @@ enum CompressionMode: String, CaseIterable, Identifiable {
 
 struct CompressionSettings {
     var mode: CompressionMode = .quality
-    var codec: Codec = .hevc
-    var quality: Quality = .medium
-    var resolution: MaxResolution = .p1080
+    var engine: Engine = .x265
+    var level: Level = .optimal
+    var resolution: MaxResolution = .original
     var targetSizeMB: Double = 5
     var keepAudio = true
 }
@@ -63,60 +95,95 @@ struct CompressionSettings {
 struct CompressionResult {
     var size: CGSize
     var fps: Double
-    var videoBitrate: Int
+    var engine: Engine
     var attempts: Int
 }
 
 enum CompressError: LocalizedError {
     case noVideoTrack
     case cancelled
+    case cannotFit(targetMB: Double, minimumMB: Double)
     case failed(String)
 
     var errorDescription: String? {
         switch self {
         case .noVideoTrack: return "В файле нет видеодорожки"
         case .cancelled: return "Отменено"
+        case let .cannotFit(target, minimum):
+            return "В \(Self.mb(target)) без «каши» не влезет: этому видео нужно минимум ~\(Self.mb(minimum)). "
+                + "Увеличьте лимит или выберите режим «По качеству»"
         case .failed(let msg): return msg
         }
+    }
+
+    var isCannotFit: Bool {
+        if case .cannotFit = self { return true }
+        return false
+    }
+
+    private static func mb(_ value: Double) -> String {
+        value.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(value)) МБ" : String(format: "%.1f МБ", value)
     }
 }
 
 private struct AudioPlan {
     var bitrate: Int
-    var channels: Int
-    var sampleRate: Int
+    var channels = 2
+    var sampleRate = 48_000
+}
 
-    /// Scales audio down as the overall budget gets tighter.
-    static func forTotalBitrate(_ total: Double) -> AudioPlan {
-        switch total {
-        case 1_000_000...: return AudioPlan(bitrate: 128_000, channels: 2, sampleRate: 48_000)
-        case 400_000...: return AudioPlan(bitrate: 96_000, channels: 2, sampleRate: 48_000)
-        case 150_000...: return AudioPlan(bitrate: 64_000, channels: 2, sampleRate: 48_000)
-        case 100_000...: return AudioPlan(bitrate: 32_000, channels: 1, sampleRate: 24_000)
-        default: return AudioPlan(bitrate: 16_000, channels: 1, sampleRate: 16_000)
-        }
-    }
+private enum RateControl {
+    case quality(Level)
+    /// Average video bitrate in bits per second.
+    case bitrate(Double)
 }
 
 private struct EncodePlan {
-    var codec: Codec
+    var engine: Engine
     var isHDR: Bool
     var size: CGSize
     /// Output frame rate; frames are dropped when it's below the source rate.
     var fps: Double
     var sourceFps: Double
-    var videoBitrate: Double
+    var rate: RateControl
+    var sourceBitrate: Double?
     var audio: AudioPlan?
 
     var minFrameInterval: Double { fps < sourceFps * 0.95 ? 1 / fps : 0 }
+}
+
+/// Feeds one writer input from a sample source on the writer's callback queue.
+/// @unchecked: the input and source are only touched from that one serial queue.
+private final class PumpJob: @unchecked Sendable {
+    private let input: AVAssetWriterInput
+    private let next: () -> CMSampleBuffer?
+
+    init(input: AVAssetWriterInput, next: @escaping () -> CMSampleBuffer?) {
+        self.input = input
+        self.next = next
+    }
+
+    func run(queue: DispatchQueue) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            input.requestMediaDataWhenReady(on: queue) { [self] in
+                while input.isReadyForMoreMediaData {
+                    guard let sample = next(), input.append(sample) else {
+                        input.markAsFinished()
+                        cont.resume()
+                        return
+                    }
+                }
+            }
+        }
+    }
 }
 
 final class VideoCompressor {
     private var reader: AVAssetReader?
     private var isCancelled = false
 
-    /// Roughly where Apple Silicon's encoder stops honoring lower bitrates at 30 fps (measured at 144p).
-    static let hardwareFloorBitrate: Double = 60_000
+    /// Never go below this short side in size mode, it stops being watchable.
+    static let minimumShortSide: CGFloat = 480
 
     func cancel() {
         isCancelled = true
@@ -135,60 +202,63 @@ final class VideoCompressor {
             try await videoTrack.load(.naturalSize, .nominalFrameRate, .estimatedDataRate, .mediaCharacteristics)
         let audioTrack = settings.keepAudio ? try await asset.loadTracks(withMediaType: .audio).first : nil
 
-        // HDR (e.g. iPhone Dolby Vision/HLG) is kept as 10-bit HEVC; H.264 can't carry it.
+        // HDR (e.g. iPhone Dolby Vision/HLG) goes through the hardware encoder as 10-bit HEVC,
+        // which keeps the HDR look; the bundled x265 is 8-bit and H.264 can't carry HDR.
         let isHDR = characteristics.contains(.containsHDRVideo)
-        let codec: Codec = isHDR ? .hevc : settings.codec
+        let engine: Engine = isHDR ? .hardwareHEVC : settings.engine
         let fps = nominalFps > 0 ? Double(nominalFps) : 30
-        let sourceRate = dataRate > 0 ? Double(dataRate) : .infinity
 
-        var plan = EncodePlan(codec: codec, isHDR: isHDR, size: .zero, fps: fps, sourceFps: fps,
-                              videoBitrate: 0, audio: nil)
+        var plan = EncodePlan(engine: engine, isHDR: isHDR, size: .zero, fps: fps, sourceFps: fps,
+                              rate: .quality(settings.level),
+                              sourceBitrate: dataRate > 0 ? Double(dataRate) : nil, audio: nil)
 
         switch settings.mode {
         case .quality:
             plan.size = Self.targetSize(naturalSize, limit: settings.resolution.shortSide)
-            var bitrate = Double(plan.size.width * plan.size.height) * fps * settings.quality.bitsPerPixel
-            if codec == .h264 { bitrate *= 1.6 }
-            plan.videoBitrate = max(min(bitrate, sourceRate * 0.9), 250_000)
-            if audioTrack != nil { plan.audio = AudioPlan(bitrate: 128_000, channels: 2, sampleRate: 48_000) }
-
+            if audioTrack != nil { plan.audio = AudioPlan(bitrate: settings.level.audioBitrate) }
             try await encode(asset: asset, videoTrack: videoTrack, audioTrack: audioTrack,
                              output: output, plan: plan, progress: progress)
-            return CompressionResult(size: plan.size, fps: plan.fps,
-                                     videoBitrate: Int(plan.videoBitrate), attempts: 1)
+            return CompressionResult(size: plan.size, fps: plan.fps, engine: engine, attempts: 1)
 
         case .targetSize:
             let targetBytes = settings.targetSizeMB * 1_000_000
             let seconds = max(duration.seconds, 0.1)
+            plan.fps = min(fps, 30) // 60 fps eats half the budget for little visible gain
             // ~3% goes to mp4 container overhead (moov, sample tables).
             let totalRate = targetBytes * 8 * 0.97 / seconds
-            if audioTrack != nil { plan.audio = AudioPlan.forTotalBitrate(totalRate) }
-            plan.videoBitrate = max(min(totalRate - Double(plan.audio?.bitrate ?? 0), sourceRate * 0.9), 40_000)
-            plan.size = Self.fittingSize(naturalSize, bitrate: plan.videoBitrate, fps: fps, codec: codec,
-                                         limit: settings.resolution.shortSide)
-            // The hardware encoder can't go much below this at 30 fps, so spend the budget on fewer frames.
-            if plan.videoBitrate < Self.hardwareFloorBitrate {
-                plan.fps = max(5, min(fps, fps * plan.videoBitrate / Self.hardwareFloorBitrate))
+            if audioTrack != nil {
+                plan.audio = AudioPlan(bitrate: totalRate > 1_500_000 ? 128_000 : totalRate > 600_000 ? 96_000 : 64_000)
             }
+            let audioRate = Double(plan.audio?.bitrate ?? 0)
+            var videoRate = totalRate - audioRate
+            if let source = plan.sourceBitrate { videoRate = min(videoRate, source * 0.9) }
 
-            // The hardware encoder's rate control isn't exact, so verify and retry if we overshoot.
-            let maxAttempts = 4
+            // Refuse rather than produce mush: check the budget against the smallest allowed resolution.
+            let floorSide = min(Self.minimumShortSide, min(abs(naturalSize.width), abs(naturalSize.height)))
+            let floorSize = Self.targetSize(naturalSize, limit: floorSide)
+            let floorRate = Double(floorSize.width * floorSize.height) * plan.fps * engine.minimumBitsPerPixel
+            if videoRate < floorRate {
+                let minimumBytes = (floorRate + audioRate) * seconds / 8 / 0.97
+                let minimumMB = (minimumBytes / 1_000_000 * 2).rounded(.up) / 2
+                throw CompressError.cannotFit(targetMB: settings.targetSizeMB, minimumMB: minimumMB)
+            }
+            plan.size = Self.fittingSize(naturalSize, bitrate: videoRate, fps: plan.fps, engine: engine,
+                                         limit: settings.resolution.shortSide, floor: floorSide)
+
+            // Single-pass rate control isn't exact, so verify and retry if we overshoot.
+            let maxAttempts = 3
             for attempt in 1...maxAttempts {
+                plan.rate = .bitrate(videoRate)
                 try await encode(asset: asset, videoTrack: videoTrack, audioTrack: audioTrack,
                                  output: output, plan: plan, progress: progress)
                 let actual = Double(AppModel.fileSize(output))
                 if actual <= targetBytes || attempt == maxAttempts {
-                    return CompressionResult(size: plan.size, fps: plan.fps,
-                                             videoBitrate: Int(plan.videoBitrate), attempts: attempt)
+                    return CompressionResult(size: plan.size, fps: plan.fps, engine: engine, attempts: attempt)
                 }
-                let audioBytes = Double(plan.audio?.bitrate ?? 0) / 8 * seconds
+                let audioBytes = audioRate / 8 * seconds
                 let videoBytes = max(actual - audioBytes, 1)
                 let allowedVideoBytes = max(targetBytes * 0.97 - audioBytes, targetBytes * 0.1)
-                let ratio = allowedVideoBytes / videoBytes * 0.95
-                if plan.videoBitrate * ratio < Self.hardwareFloorBitrate {
-                    plan.fps = max(5, plan.fps * ratio)
-                }
-                plan.videoBitrate = max(plan.videoBitrate * ratio, 10_000)
+                videoRate *= allowedVideoBytes / videoBytes * 0.95
                 progress(0)
             }
             fatalError("unreachable")
@@ -216,29 +286,28 @@ final class VideoCompressor {
         videoOutput.alwaysCopiesSampleData = false
         reader.add(videoOutput)
 
-        let roundedFps = Int(plan.fps.rounded())
-        var compression: [String: Any] = [
-            AVVideoAverageBitRateKey: Int(plan.videoBitrate),
-            AVVideoExpectedSourceFrameRateKey: max(roundedFps, 1),
-            AVVideoMaxKeyFrameIntervalKey: max(roundedFps * 2, 2),
-        ]
-        if plan.codec == .hevc {
-            compression[AVVideoProfileLevelKey] = (plan.isHDR ? kVTProfileLevel_HEVC_Main10_AutoLevel
-                                                              : kVTProfileLevel_HEVC_Main_AutoLevel) as String
+        let videoInput: AVAssetWriterInput
+        var x265: X265Encoder?
+        if plan.engine == .x265 {
+            let rate: X265Encoder.Rate
+            switch plan.rate {
+            case .quality(let level): rate = .crf(level.crf)
+            case .bitrate(let bps): rate = .bitrate(bps)
+            }
+            let pixels = plan.size.width * plan.size.height
+            let encoder = try X265Encoder(
+                width: Int(plan.size.width), height: Int(plan.size.height), fps: plan.fps, rate: rate,
+                maxBitrate: plan.sourceBitrate,
+                color: formatDescriptions.first.flatMap(X265Encoder.colorTags(from:)),
+                // "medium" is the sweet spot up to 1080p; above that it gets too slow for a desktop app.
+                preset: pixels > 2_100_000 ? "fast" : "medium")
+            videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil,
+                                            sourceFormatHint: encoder.formatDescription)
+            x265 = encoder
         } else {
-            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+            videoInput = AVAssetWriterInput(mediaType: .video,
+                                            outputSettings: Self.hardwareSettings(plan, formatDescriptions.first))
         }
-        var videoSettings: [String: Any] = [
-            AVVideoCodecKey: plan.codec == .hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
-            AVVideoWidthKey: Int(plan.size.width),
-            AVVideoHeightKey: Int(plan.size.height),
-            AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
-            AVVideoCompressionPropertiesKey: compression,
-        ]
-        if let fd = formatDescriptions.first, let color = Self.colorProperties(fd) {
-            videoSettings[AVVideoColorPropertiesKey] = color
-        }
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.transform = transform
         videoInput.expectsMediaDataInRealTime = false
         writer.add(videoInput)
@@ -274,21 +343,22 @@ final class VideoCompressor {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let total = max(duration.seconds, 0.001)
-        var lastReported = -1.0
-        async let videoDone: Void = Self.pump(videoOutput, into: videoInput, queue: DispatchQueue(label: "video"),
-                                              minFrameInterval: plan.minFrameInterval) { time in
-            let p = min(max(time.seconds / total, 0), 1)
-            if p - lastReported >= 0.005 {
-                lastReported = p
-                progress(p)
+        let reporter = ProgressReporter(total: duration.seconds, progress: progress)
+        let frames = FrameReader(output: videoOutput, minFrameInterval: plan.minFrameInterval)
+        let nextVideo: () -> CMSampleBuffer?
+        if let x265 {
+            nextVideo = { x265.nextSample(from: frames.next, onInput: reporter.report) }
+        } else {
+            nextVideo = {
+                let sample = frames.next()
+                if let sample { reporter.report(CMSampleBufferGetPresentationTimeStamp(sample)) }
+                return sample
             }
         }
-        async let audioDone: Void = {
-            if let (out, inp) = audioPair {
-                await Self.pump(out, into: inp, queue: DispatchQueue(label: "audio"), onSample: nil)
-            }
-        }()
+        let videoJob = PumpJob(input: videoInput, next: nextVideo)
+        let audioJob = audioPair.map { output, input in PumpJob(input: input) { output.copyNextSampleBuffer() } }
+        async let videoDone: Void = videoJob.run(queue: DispatchQueue(label: "video"))
+        async let audioDone: Void = { if let audioJob { await audioJob.run(queue: DispatchQueue(label: "audio")) } }()
         _ = await (videoDone, audioDone)
 
         if isCancelled {
@@ -296,10 +366,10 @@ final class VideoCompressor {
             try? FileManager.default.removeItem(at: output)
             throw CompressError.cancelled
         }
-        if reader.status == .failed {
+        if reader.status == .failed || x265?.error != nil {
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: output)
-            throw CompressError.failed(reader.error?.localizedDescription ?? "Ошибка чтения")
+            throw x265?.error ?? CompressError.failed(reader.error?.localizedDescription ?? "Ошибка чтения")
         }
         await writer.finishWriting()
         guard writer.status == .completed else {
@@ -309,35 +379,36 @@ final class VideoCompressor {
         progress(1)
     }
 
-    private static func pump(_ output: AVAssetReaderOutput, into input: AVAssetWriterInput,
-                             queue: DispatchQueue, minFrameInterval: Double = 0,
-                             onSample: ((CMTime) -> Void)?) async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            var nextFrameTime = -Double.infinity
-            input.requestMediaDataWhenReady(on: queue) {
-                while input.isReadyForMoreMediaData {
-                    guard let sample = output.copyNextSampleBuffer() else {
-                        input.markAsFinished()
-                        cont.resume()
-                        return
-                    }
-                    let time = CMSampleBufferGetPresentationTimeStamp(sample)
-                    if minFrameInterval > 0 {
-                        // Decimate the frame rate: keep a frame only once enough time has passed.
-                        if time.seconds < nextFrameTime { continue }
-                        nextFrameTime = nextFrameTime.isFinite
-                            ? max(nextFrameTime + minFrameInterval, time.seconds + minFrameInterval * 0.5)
-                            : time.seconds + minFrameInterval
-                    }
-                    guard input.append(sample) else {
-                        input.markAsFinished()
-                        cont.resume()
-                        return
-                    }
-                    onSample?(time)
-                }
-            }
+    private static func hardwareSettings(_ plan: EncodePlan, _ fd: CMFormatDescription?) -> [String: Any] {
+        let roundedFps = max(Int(plan.fps.rounded()), 1)
+        var compression: [String: Any] = [
+            AVVideoExpectedSourceFrameRateKey: roundedFps,
+            AVVideoMaxKeyFrameIntervalKey: roundedFps * 2,
+        ]
+        switch plan.rate {
+        case .quality(let level):
+            // Constant quality: Apple Silicon's take on CRF.
+            compression[AVVideoQualityKey] = level.hardwareQuality(plan.engine)
+        case .bitrate(let bps):
+            compression[AVVideoAverageBitRateKey] = Int(bps)
         }
+        if plan.engine == .hardwareH264 {
+            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+        } else {
+            compression[AVVideoProfileLevelKey] = (plan.isHDR ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                                                              : kVTProfileLevel_HEVC_Main_AutoLevel) as String
+        }
+        var settings: [String: Any] = [
+            AVVideoCodecKey: plan.engine == .hardwareH264 ? AVVideoCodecType.h264 : AVVideoCodecType.hevc,
+            AVVideoWidthKey: Int(plan.size.width),
+            AVVideoHeightKey: Int(plan.size.height),
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill,
+            AVVideoCompressionPropertiesKey: compression,
+        ]
+        if let fd, let color = colorProperties(fd) {
+            settings[AVVideoColorPropertiesKey] = color
+        }
+        return settings
     }
 
     /// Scales so the short side fits `limit`, keeping aspect ratio and even dimensions.
@@ -352,19 +423,18 @@ final class VideoCompressor {
         return CGSize(width: even(w), height: even(h))
     }
 
-    /// Largest standard resolution whose bits-per-pixel stays watchable at the given bitrate.
-    static func fittingSize(_ natural: CGSize, bitrate: Double, fps: Double, codec: Codec,
-                            limit: CGFloat?) -> CGSize {
+    /// Largest standard resolution (not below `floor`) whose bits-per-pixel stays clean at the given bitrate.
+    static func fittingSize(_ natural: CGSize, bitrate: Double, fps: Double, engine: Engine,
+                            limit: CGFloat?, floor: CGFloat) -> CGSize {
         let shortSide = min(abs(natural.width), abs(natural.height))
         let cap = min(limit ?? shortSide, shortSide)
-        let candidates: [CGFloat] = [2160, 1440, 1080, 720, 540, 480, 360, 240, 144]
-        for side in candidates where side <= cap || side == candidates.last {
-            let size = targetSize(natural, limit: min(side, cap))
-            if Double(size.width * size.height) * fps * codec.minBitsPerPixel <= bitrate {
+        for side in [2160, 1440, 1080, 720, 540] as [CGFloat] where side <= cap && side > floor {
+            let size = targetSize(natural, limit: side)
+            if Double(size.width * size.height) * fps * engine.comfortableBitsPerPixel <= bitrate {
                 return size
             }
         }
-        return targetSize(natural, limit: min(candidates.last!, cap))
+        return targetSize(natural, limit: min(floor, cap))
     }
 
     private static func colorProperties(_ fd: CMFormatDescription) -> [String: Any]? {
@@ -379,5 +449,50 @@ final class VideoCompressor {
             AVVideoTransferFunctionKey: transfer,
             AVVideoYCbCrMatrixKey: matrix,
         ]
+    }
+}
+
+/// Reads decoded frames, optionally dropping some to reach a lower frame rate.
+private final class FrameReader {
+    private let output: AVAssetReaderOutput
+    private let minFrameInterval: Double
+    private var nextFrameTime = -Double.infinity
+
+    init(output: AVAssetReaderOutput, minFrameInterval: Double) {
+        self.output = output
+        self.minFrameInterval = minFrameInterval
+    }
+
+    func next() -> CMSampleBuffer? {
+        while let sample = output.copyNextSampleBuffer() {
+            guard minFrameInterval > 0 else { return sample }
+            let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if time < nextFrameTime { continue }
+            nextFrameTime = nextFrameTime.isFinite
+                ? max(nextFrameTime + minFrameInterval, time + minFrameInterval * 0.5)
+                : time + minFrameInterval
+            return sample
+        }
+        return nil
+    }
+}
+
+/// Throttles progress callbacks to every half percent.
+private final class ProgressReporter {
+    private let total: Double
+    private let progress: (Double) -> Void
+    private var last = -1.0
+
+    init(total: Double, progress: @escaping (Double) -> Void) {
+        self.total = max(total, 0.001)
+        self.progress = progress
+    }
+
+    func report(_ time: CMTime) {
+        let p = min(max(time.seconds / total, 0), 1)
+        if p - last >= 0.005 {
+            last = p
+            progress(p)
+        }
     }
 }

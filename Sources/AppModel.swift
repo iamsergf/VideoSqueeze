@@ -6,6 +6,8 @@ struct VideoItem: Identifiable {
     enum Status: Equatable {
         case pending, running, done, cancelled
         case failed(String)
+        /// Not an error, but nothing was produced (e.g. the size limit is unreachable without mush).
+        case warning(String)
     }
 
     let id = UUID()
@@ -17,6 +19,7 @@ struct VideoItem: Identifiable {
     var outputSize: Int64?
     var result: CompressionResult?
     var targetBytes: Int64?
+    var startedAt: Date?
 }
 
 @MainActor
@@ -77,6 +80,7 @@ final class AppModel: ObservableObject {
                 let output = Self.outputURL(for: input)
                 items[index].status = .running
                 items[index].progress = 0
+                items[index].startedAt = Date()
 
                 let compressor = VideoCompressor()
                 current = compressor
@@ -94,6 +98,8 @@ final class AppModel: ObservableObject {
                         $0.targetBytes = settings.mode == .targetSize
                             ? Int64(settings.targetSizeMB * 1_000_000) : nil
                     }
+                } catch let error as CompressError where error.isCannotFit {
+                    update(id) { $0.status = .warning(error.localizedDescription) }
                 } catch CompressError.cancelled {
                     update(id) { $0.status = .cancelled; $0.progress = 0 }
                 } catch {

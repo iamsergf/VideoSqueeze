@@ -19,15 +19,27 @@ struct VideoSqueezeApp: App {
     }
 }
 
-/// Headless mode for scripting/testing: VideoSqueeze --cli <input> <output> [h264] [720] [size=<MB>]
+/// Headless mode for scripting/testing:
+/// VideoSqueeze --cli <input> <output> [engine=x265|hw|h264] [level=optimal|small|smallest] [size=<MB>] [720]
 func runCLI(_ args: [String]) -> Never {
     var settings = CompressionSettings()
-    if args.contains("h264") { settings.codec = .h264 }
+    func value(_ key: String) -> String? {
+        args.first { $0.hasPrefix(key + "=") }.map { String($0.dropFirst(key.count + 1)) }
+    }
+    switch value("engine") {
+    case "hw": settings.engine = .hardwareHEVC
+    case "h264": settings.engine = .hardwareH264
+    default: settings.engine = .x265
+    }
+    switch value("level") {
+    case "small": settings.level = .small
+    case "smallest": settings.level = .smallest
+    default: settings.level = .optimal
+    }
     if args.contains("720") { settings.resolution = .p720 }
-    if let arg = args.first(where: { $0.hasPrefix("size=") }), let mb = Double(arg.dropFirst(5)) {
+    if let mb = value("size").flatMap(Double.init) {
         settings.mode = .targetSize
         settings.targetSizeMB = mb
-        settings.resolution = .original
     }
     let input = URL(fileURLWithPath: args[0])
     let output = URL(fileURLWithPath: args[1])
@@ -36,7 +48,7 @@ func runCLI(_ args: [String]) -> Never {
     Task.detached {
         do {
             let r = try await VideoCompressor().compress(input: input, output: output, settings: settings) { _ in }
-            print("OK \(Int(r.size.width))x\(Int(r.size.height)) fps=\(Int(r.fps.rounded())) video=\(r.videoBitrate / 1000)kbps attempts=\(r.attempts)")
+            print("OK \(Int(r.size.width))x\(Int(r.size.height)) fps=\(Int(r.fps.rounded())) engine=\(r.engine) attempts=\(r.attempts)")
         } catch {
             print("\nERROR: \(error.localizedDescription)")
             code = 1

@@ -77,8 +77,8 @@ struct ContentView: View {
                 .pickerStyle(.segmented)
 
                 if model.settings.mode == .quality {
-                    Picker("Качество", selection: $model.settings.quality) {
-                        ForEach(Quality.allCases) { Text($0.rawValue).tag($0) }
+                    Picker("Сжатие", selection: $model.settings.level) {
+                        ForEach(Level.allCases) { Text($0.rawValue).tag($0) }
                     }
                 } else {
                     HStack(spacing: 6) {
@@ -97,8 +97,8 @@ struct ContentView: View {
             .fixedSize()
 
             HStack(spacing: 16) {
-                Picker("Кодек", selection: $model.settings.codec) {
-                    ForEach(Codec.allCases) { Text($0.rawValue).tag($0) }
+                Picker("Кодек", selection: $model.settings.engine) {
+                    ForEach(Engine.allCases) { Text($0.rawValue).tag($0) }
                 }
                 Picker("Макс. разрешение", selection: $model.settings.resolution) {
                     ForEach(MaxResolution.allCases) { Text($0.rawValue).tag($0) }
@@ -108,12 +108,10 @@ struct ContentView: View {
             .disabled(model.isRunning)
             .fixedSize()
 
-            if model.settings.mode == .targetSize {
-                Text("Разрешение подбирается автоматически: чем длиннее видео, тем ниже. "
-                     + "Для 5 МБ комфортно ~1–2 минуты, дальше качество заметно падает.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 Button("Добавить…", action: model.openPanel)
@@ -134,6 +132,20 @@ struct ContentView: View {
             }
         }
         .padding(16)
+    }
+
+    private var hint: String {
+        let engine: String
+        switch model.settings.engine {
+        case .x265: engine = "x265 сжимает лучше всего, но медленнее аппаратного: 1080p в 2–3 раза быстрее реального времени, 4K заметно дольше."
+        case .hardwareHEVC: engine = "Аппаратный кодер M1: за секунды, но файлы примерно вдвое больше, чем у x265."
+        case .hardwareH264: engine = "H.264 открывается везде, даже на старых устройствах, но файлы самые большие."
+        }
+        if model.settings.mode == .targetSize {
+            return engine + " Разрешение подбирается само, но не ниже 480p. Если без «каши» не влезть, "
+                + "файл не будет испорчен: приложение подскажет реальный минимум."
+        }
+        return engine
     }
 }
 
@@ -185,13 +197,14 @@ struct ItemRow: View {
         case .done: return "checkmark.circle.fill"
         case .cancelled: return "stop.circle"
         case .failed: return "exclamationmark.triangle.fill"
+        case .warning: return "exclamationmark.circle"
         }
     }
 
     private var iconColor: Color {
         switch item.status {
         case .done: return .green
-        case .failed: return .orange
+        case .failed, .warning: return .orange
         case .running: return .accentColor
         default: return .secondary
         }
@@ -201,7 +214,8 @@ struct ItemRow: View {
         let original = format(item.originalSize)
         switch item.status {
         case .pending: return original
-        case .running: return "\(original) · \(Int(item.progress * 100))%"
+        case .running: return "\(original) · \(Int(item.progress * 100))%" + remaining
+        case .warning(let msg): return msg
         case .cancelled: return "\(original) · отменено"
         case .failed(let msg): return "Ошибка: \(msg)"
         case .done:
@@ -220,6 +234,13 @@ struct ItemRow: View {
             }
             return text
         }
+    }
+
+    private var remaining: String {
+        guard let start = item.startedAt, item.progress > 0.03 else { return "" }
+        let left = Date().timeIntervalSince(start) * (1 - item.progress) / item.progress
+        if left < 60 { return " · осталось ~\(max(Int(left / 5) * 5, 5)) с" }
+        return " · осталось ~\(Int((left / 60).rounded(.up))) мин"
     }
 
     private func format(_ bytes: Int64) -> String {
