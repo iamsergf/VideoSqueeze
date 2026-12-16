@@ -9,6 +9,8 @@ struct VideoSqueezeApp: App {
             ContentView()
                 .environmentObject(model)
         }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1080, height: 700)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
