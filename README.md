@@ -6,6 +6,14 @@ A native macOS app that makes videos much smaller without making them look worse
 
 Under the hood it's the same kind of encoder online converters use, **x265**, running locally on your Mac: nothing is uploaded anywhere.
 
+![VideoSqueeze compressing three videos](docs/running.png)
+
+| By quality | By size: no bigger than 8 MB each |
+|---|---|
+| ![Finished queue: 102.4 MB became 49.8 MB](docs/done.png) | ![Size mode: every file under 8 MB](docs/size.png) |
+
+The interface is in Russian.
+
 ## Features
 
 - **Drag & drop** one or many videos (MOV, MP4, M4V and anything else macOS can play)
